@@ -12219,6 +12219,7 @@ static const ggml_type all_types[] = {
     GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+    GGML_TYPE_Q4_SYM16K, GGML_TYPE_QT_MS32K4,
 };
 
 static const ggml_type base_types[] = {
@@ -12231,7 +12232,8 @@ static const ggml_type base_types[] = {
     GGML_TYPE_Q4_K,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, // TODO: or "other"
     GGML_TYPE_F8_E4M3,
-    GGML_TYPE_IQ2_XXS
+    GGML_TYPE_IQ2_XXS,
+    GGML_TYPE_Q4_SYM16K, GGML_TYPE_QT_MS32K4, // Millie-format custom types
 };
 
 static const ggml_type other_types[] = {
@@ -14494,6 +14496,67 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Millie-format custom types: tail dimensions across dispatch boundaries and broadcast sample/channel strides.
+    for (ggml_type type_a : {GGML_TYPE_Q4_SYM16K, GGML_TYPE_QT_MS32K4}) {
+        const int64_t bk = ggml_blck_size(type_a);
+        for (int64_t k : {bk, 2*bk, 3*bk, 5*bk, 8*bk}) {
+            for (int64_t n : {2, 3, 8, 31, 32, 33}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 7, n, k, {1, 1}, {1, 1}));
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 7, n, k));
+            }
+        }
+        for (auto r : {std::array<int64_t, 2>{1, 1}, std::array<int64_t, 2>{2, 2}}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 7, 1, 3*bk, {2, 2}, r));
+        }
+        // batch-1 kernel bounds: row tails and K across dispatch widths. Not m = 1: one or two outputs make the NMSE the
+        // relative error of a single dot product, which the Q8_0-rounded CPU reference misses by > 5e-4 at random.
+        for (int64_t m : {3, 7, 200, 520}) {
+            for (int64_t k : {512, 768, 1280, 2048}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, m, 1, k));
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+            }
+        }
+        for (bool b : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 1, 512, 2048, true, 16, 8, b));
+            test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 1, 200, 768, true, 16, 8, b));
+        }
+        test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 1, 520, 1280));
+        for (int64_t m : {1, 2, 4, 8}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, m, 512, 2048, true, 16, 8, false,
+                false, true, false, {1, 1}));
+        }
+        // GET_ROWS at the token-embedding width (Millie stores token_embd in Q4_SYM16K)
+        for (int n_rows : {1, 7, 33}) {
+            test_cases.emplace_back(new test_get_rows(type_a, 2048, 300, n_rows, 1, 1, false));
+        }
+    }
+    // MMVQ MUL_MAT_ID batch 1 with fewer rows than a CUDA block (small-K path): rows past ne01 must not be written
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        for (int64_t m : {3, 7}) {
+            for (int64_t k : {512, 768}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, m, 1, k));
+            }
+        }
+    }
+    // Millie-1.1-35B-A3B shapes. Routed experts (QT_MS32K4, 8 of 16 here): gate/up k = 2048 -> 512, down k = 512 -> 2048;
+    // decode, MTP-verify-sized and prefill batches.
+    for (int n : {1, 2, 3, 8, 33, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_QT_MS32K4, GGML_TYPE_F32, 16, 8, true,  512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_QT_MS32K4, GGML_TYPE_F32, 16, 8, false, 2048, n, 512));
+    }
+    // non-ID prefill tiles for the ternary type (the expert matrices otherwise only reach them through MUL_MAT_ID)
+    for (int n : {33, 512}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_QT_MS32K4, GGML_TYPE_F32, 512, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_QT_MS32K4, GGML_TYPE_F32, 2048, n, 512, {1, 1}, {1, 1}));
+    }
+    // Trunk (Q4_SYM16K): attn_qkv 2048 -> 8192, ssm_out 4096 -> 2048, shared expert 2048 -> 512 and 512 -> 2048.
+    for (int n : {1, 2, 3, 8, 33, 512}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_SYM16K, GGML_TYPE_F32, 8192, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_SYM16K, GGML_TYPE_F32, 2048, n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_SYM16K, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_SYM16K, GGML_TYPE_F32, 2048, n,  512, {1, 1}, {1, 1}));
+    }
+
     for (ggml_type type_a : other_types) {
         for (ggml_type type_b : {GGML_TYPE_F32 /*, GGML_TYPE_F16 */}) {
             for (int n_mats : {4}) {
@@ -16363,6 +16426,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+
+    // Millie-1.1-35B-A3B (QT_MS32K4 experts, 256 of them, 8 used): fused gate/up + SwiGLU (k 2048 -> 512) and down
+    // (512 -> 2048); Q4_SYM16K trunk (attn_qkv 2048 -> 8192)
+    for (int bs : {1, 2, 4, 512}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_QT_MS32K4, GGML_GLU_OP_SWIGLU, bs, 512, 2048, true, 256, 8, true));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_QT_MS32K4, GGML_TYPE_F32, 256, 8, false, 2048, bs, 512));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_SYM16K, GGML_TYPE_F32, 8192, bs, 2048, {1, 1}, {1, 1}));
+    }
 
     // gpt-oss-20b
     for (int bs : {1, 4, 8, 512}) {

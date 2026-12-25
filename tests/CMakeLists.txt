@@ -403,6 +403,11 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
+    # Millie-format custom types; test-ternary-dot [baseline libggml-cpu.so [model.gguf]] also checks bit identity
+    llama_build_and_test(test-ternary-dot.cpp  LABEL "main behavior"  LINK ggml)
+    target_link_libraries(test-ternary-dot PRIVATE ${CMAKE_DL_LIBS})
+    llama_build_and_test(test-custom-type-remap.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-millie-validation.cpp  LABEL "main behavior"  LINK ggml)
 endif()
 
 # libmtmd
