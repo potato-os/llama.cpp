@@ -1,3 +1,40 @@
+# llama.cpp for Qwen4-35B-A3B-Potato-Ternary
+
+This branch is [llama.cpp](https://github.com/ggml-org/llama.cpp) of 4 December 2026 (`c59af87cb`) plus what
+[Slomin/Qwen4-35B-A3B-Potato-Ternary](https://huggingface.co/Slomin/Qwen4-35B-A3B-Potato-Ternary) needs:
+
+- tensor types 55 (`Q4_sym_g16_sq8_sg8`), 57 (`Qt_sym_ms_g32_sq4_sg8`) and 60 (`Qt_sym_ms_g128_f16`), and the `general.tensor_types` metadata
+- `prism.hadamard.block_sizes`: one block size per weight, for the `qwen4exp` architecture
+
+| backend | state |
+|---|---|
+| CPU, x86 (AVX2) | tested with the model |
+| CUDA | tested with the model |
+| CPU, ARM (NEON) | included, not tested |
+| Vulkan | included, not tested with this model |
+| Metal and others | the new types are not supported |
+
+Build and run:
+
+```sh
+git clone --branch qwen4-ternary --single-branch https://github.com/potato-os/llama.cpp
+cd llama.cpp
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON    # without -DGGML_CUDA=ON for CPU only
+cmake --build build --config Release -j 8 --target llama-server
+
+./build/bin/llama-server -m Qwen4-35B-A3B-Potato-Ternary.gguf -ngl 99 -fa on \
+  -ot per_layer_token_embd=CPU --lazy-mode on -c 98304 -np 8 --jinja --reasoning-format auto
+```
+
+For images, add `--mmproj mmproj-Qwen4-35B-A3B-Potato-Ternary-Q4_0.gguf`. The sampling settings are on the model card.
+
+Types 55 and 57 and parts of their kernels come from the [Millie runtime](https://github.com/llmsforall/millie-runtime) (MIT, see
+`licenses/LICENSE-millie-runtime`).
+
+The original llama.cpp README follows.
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
