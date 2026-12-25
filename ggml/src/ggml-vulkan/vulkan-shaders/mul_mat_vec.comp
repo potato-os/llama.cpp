@@ -74,6 +74,31 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             ibi += p.ncols;
 
 #if K_PER_ITER == 8
+#if defined(DATA_A_QT_MS32K4)
+            const uint blk = a_offset + ib;
+            const uint mb = uint(data_a[blk].mask[iqs >> 3]);
+#if USE_SUBGROUP_ADD || USE_SUBGROUP_ADD_NO_SHMEM
+            const uint idx = (gl_SubgroupSize >= 32u)
+                ? (subgroupExclusiveAdd(uint(bitCount(mb))) & 127u)
+                : tern_sign_base(ib, iqs, a_offset);
+#else
+            const uint idx = tern_sign_base(ib, iqs, a_offset);
+#endif
+            const uint sbyte = idx >> 3;
+            uint sbit = (uint(data_a[blk].signs[sbyte]) |
+                        (uint(data_a[blk].signs[min(sbyte + 1u, 15u)]) << 8)) >> (idx & 7u);
+            float qsum = 0.0f;
+            if ((mb & 0x01u) != 0u) { qsum += (sbit & 1u) != 0u ? -float(bv0.x) : float(bv0.x); sbit >>= 1; }
+            if ((mb & 0x02u) != 0u) { qsum += (sbit & 1u) != 0u ? -float(bv0.y) : float(bv0.y); sbit >>= 1; }
+            if ((mb & 0x04u) != 0u) { qsum += (sbit & 1u) != 0u ? -float(bv0.z) : float(bv0.z); sbit >>= 1; }
+            if ((mb & 0x08u) != 0u) { qsum += (sbit & 1u) != 0u ? -float(bv0.w) : float(bv0.w); sbit >>= 1; }
+            if ((mb & 0x10u) != 0u) { qsum += (sbit & 1u) != 0u ? -float(bv1.x) : float(bv1.x); sbit >>= 1; }
+            if ((mb & 0x20u) != 0u) { qsum += (sbit & 1u) != 0u ? -float(bv1.y) : float(bv1.y); sbit >>= 1; }
+            if ((mb & 0x40u) != 0u) { qsum += (sbit & 1u) != 0u ? -float(bv1.z) : float(bv1.z); sbit >>= 1; }
+            if ((mb & 0x80u) != 0u) { qsum += (sbit & 1u) != 0u ? -float(bv1.w) : float(bv1.w); }
+            const float sc = tern_subscale(ib, iqs >> 5, a_offset);
+            temp[j][n] += FLOAT_TYPE(qsum * sc * float(data_a[blk].d));
+#else
             vec4 v = dequantize4(ib, iqs, a_offset);
             vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
 
@@ -91,6 +116,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
                 rowtmp *= dm.x;
 
             temp[j][n] += rowtmp;
+#endif
 #else
             if (!OOB_w) {
                 const vec4 v = dequantize4(ib, iqs, a_offset);
