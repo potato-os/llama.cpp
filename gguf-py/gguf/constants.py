@@ -26,6 +26,9 @@ class Keys:
         ALIGNMENT                  = "general.alignment"
         FILE_TYPE                  = "general.file_type"
 
+        # Custom tensor types: string array of "<id>=<canonical name>" (Millie convention, see gguf.cpp)
+        TENSOR_TYPES               = "general.tensor_types"
+
         # Per-tensor extra options (tensor name array + parallel option arrays, e.g. prec_a4).
         TENSOR_EXTRA_NAME          = "general.tensor_extra.name"
         TENSOR_EXTRA_PREC_A4       = "general.tensor_extra.prec_a4"
@@ -589,6 +592,7 @@ class Keys:
         VERSION              = "prism.hadamard.version"
         TIED_OUTPUT          = "prism.hadamard.tied_output"
         BLOCK_SIZE           = "prism.hadamard.block_size"
+        BLOCK_SIZES          = "prism.hadamard.block_sizes"
         TRANSFORM            = "prism.hadamard.transform"
         AXIS                 = "prism.hadamard.axis"
         SIGN_MODE            = "prism.hadamard.sign_mode"
@@ -7620,6 +7624,11 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     F8_E4M3 = 43
+    # 44-54 and 56 are not assigned here; 55 and 57 are the Millie runtime's ids for these layouts.
+    # Files that use them should declare general.tensor_types (canonical names in TENSOR_TYPE_NAMES).
+    Q4_SYM16K = 55  # Q4_sym_g16_sq8_sg8: 4-bit symmetric, 16-weight groups, int8 sub-scales + fp16 super per 8
+    QT_MS32K4 = 57  # Qt_sym_ms_g32_sq4_sg8: ternary mask+sign, 128 non-zeros / 256 weights, 4-bit sub-scales + fp16 super
+    QT_MS128  = 60  # Qt_sym_ms_g128_f16: ternary mask+sign, 64 non-zeros / 128 weights, one fp16 scale (n-gram table)
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7872,6 +7881,16 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
     GGMLQuantizationType.F8_E4M3: (1, 1),
+    GGMLQuantizationType.Q4_SYM16K: (128, 2 + 8 + 64),
+    GGMLQuantizationType.QT_MS32K4: (256, 2 + 4 + 32 + 16),
+    GGMLQuantizationType.QT_MS128:  (128, 2 + 16 + 8),
+}
+
+# Canonical names of custom tensor types for general.tensor_types ("<id>=<name>"). Frozen once shipped.
+TENSOR_TYPE_NAMES: dict[GGMLQuantizationType, str] = {
+    GGMLQuantizationType.Q4_SYM16K: "Q4_sym_g16_sq8_sg8",
+    GGMLQuantizationType.QT_MS32K4: "Qt_sym_ms_g32_sq4_sg8",
+    GGMLQuantizationType.QT_MS128:  "Qt_sym_ms_g128_f16",
 }
 
 

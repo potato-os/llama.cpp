@@ -24,6 +24,7 @@ if __name__ == "__main__":
 from gguf.constants import (
     GGML_MAX_DIMS,
     GGML_QUANT_SIZES,
+    TENSOR_TYPE_NAMES,
     GGUF_DEFAULT_ALIGNMENT,
     GGUF_MAGIC,
     GGUF_VERSION,
@@ -343,6 +344,20 @@ class GGUFReader:
 
     def _build_tensors(self, start_offs: int, fields: list[ReaderField]) -> None:
         tensors = []
+        # Custom type ids are local to each file; general.tensor_types names identify the layout.
+        registry = {name: qtype for qtype, name in TENSOR_TYPE_NAMES.items()}
+        custom_types: dict[int, GGMLQuantizationType | None] = {}
+        declarations = self.fields.get("general.tensor_types")
+        if declarations is not None:
+            if declarations.types != [GGUFValueType.ARRAY, GGUFValueType.STRING]:
+                raise ValueError("general.tensor_types must be an array of strings")
+            for declaration in declarations.contents():
+                identifier, separator, name = declaration.partition("=")
+                if not separator or not identifier.isdecimal():
+                    raise ValueError(f"Invalid custom tensor type: {declaration}")
+                if int(identifier) in custom_types:
+                    raise ValueError(f"Duplicate custom tensor type ID: {identifier}")
+                custom_types[int(identifier)] = registry.get(name)
         tensor_names = set() # keep track of name to prevent duplicated tensors
         for field in fields:
             _name_len, name_data, _n_dims, dims, raw_dtype, offset_tensor = field.parts
@@ -351,7 +366,14 @@ class GGUFReader:
             if tensor_name in tensor_names:
                 raise ValueError(f'Found duplicated tensor with name {tensor_name}')
             tensor_names.add(tensor_name)
-            ggml_type = GGMLQuantizationType(raw_dtype[0])
+            identifier = int(raw_dtype[0])
+            if identifier in custom_types:
+                custom_type = custom_types[identifier]
+                if custom_type is None:
+                    raise ValueError(f"Unsupported custom tensor type ID: {identifier}")
+                ggml_type = custom_type
+            else:
+                ggml_type = GGMLQuantizationType(identifier)
             # use Python ints: np.prod on uint64 wraps silently on overflow
             n_elems = 1
             for dim in dims.tolist():
