@@ -959,6 +959,44 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .blck_size                = 0,
         .type_size                = 0,
         .is_quantized             = false,
+    },    // 44-54, 56: unassigned ids below the Millie-compatible ones
+    [44] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [45] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [46] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [47] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [48] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [49] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [50] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [51] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [52] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [53] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [54] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [GGML_TYPE_Q4_SYM16K] = {
+        .type_name                = "q4_sym16k",
+        .blck_size                = QK4_SYM16K,
+        .type_size                = sizeof(block_q4_sym16k),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q4_sym16k,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_q4_sym16k_ref,
+    },
+    [56] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [GGML_TYPE_QT_MS32K4] = {
+        .type_name                = "qt_ms32k4",
+        .blck_size                = QKT_MS32K,
+        .type_size                = sizeof(block_qt_ms32k4),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_qt_ms32k4,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_qt_ms32k4_ref,
+    },
+    [58] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [59] = { .type_name = "RESERVED", .blck_size = 0, .type_size = 0, .is_quantized = false },
+    [GGML_TYPE_QT_MS128] = {
+        .type_name                = "qt_ms128",
+        .blck_size                = QKT_MS128,
+        .type_size                = sizeof(block_qt_ms128),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_qt_ms128,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_qt_ms128_ref,
     },
 };
 
@@ -8354,6 +8392,9 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_MXFP4:   result = quantize_mxfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_NVFP4:   result = quantize_nvfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_F8_E4M3: result = quantize_f8_e4m3(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_Q4_SYM16K: result = quantize_q4_sym16k(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_QT_MS32K4: result = quantize_qt_ms32k4(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_QT_MS128: result = quantize_qt_ms128(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q2_K:    result = quantize_q2_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q3_K:    result = quantize_q3_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_K:    result = quantize_q4_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

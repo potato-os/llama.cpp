@@ -413,6 +413,21 @@ struct gguf_context * gguf_init_empty(void) {
     return new gguf_context;
 }
 
+// Registry of canonical custom-type names for the `general.tensor_types` metadata convention (Millie runtime).
+// A GGUF may carry string entries "id=name" that declare what the custom numeric type ids used in its tensor
+// headers mean. Ids are per-file handles; the NAME permanently identifies the byte layout. The reader translates
+// declared ids to this build's enum by name, so files stay readable across any renumbering.
+// Names are append-only and frozen once a file has shipped with them.
+static enum ggml_type gguf_custom_type_from_name(const std::string & name) {
+    static const std::map<std::string, enum ggml_type> registry = {
+        { "Q4_sym_g16_sq8_sg8",    GGML_TYPE_Q4_SYM16K },
+        { "Qt_sym_ms_g32_sq4_sg8", GGML_TYPE_QT_MS32K4 },
+        { "Qt_sym_ms_g128_f16",    GGML_TYPE_QT_MS128 },
+    };
+    const auto it = registry.find(name);
+    return it == registry.end() ? GGML_TYPE_COUNT : it->second;
+}
+
 template<typename T>
 bool gguf_read_emplace_helper(const struct gguf_reader & gr, std::vector<struct gguf_kv> & kv, const std::string & key, const bool is_array, const size_t n) {
     if (is_array) {
@@ -622,6 +637,37 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
         }
     }
 
+    // Parse the per-file custom tensor-type mapping (`general.tensor_types`, entries "id=name") before the tensor
+    // infos are read, so declared ids are translated to this build's enum before type validation. An id whose name
+    // this build does not know fails only if a tensor actually uses it. Files without the key load as before.
+    std::map<int32_t, enum ggml_type> type_remap;
+    std::map<int32_t, std::string>    type_unknown;
+    for (const auto & kv : ctx->kv) {
+        if (kv.get_key() != "general.tensor_types" || kv.get_type() != GGUF_TYPE_STRING) {
+            continue;
+        }
+        for (const std::string & entry : kv.data_string) {
+            const size_t eq = entry.find('=');
+            char * end = nullptr;
+            const long id = eq == std::string::npos ? 0 : strtol(entry.c_str(), &end, 10);
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= entry.size() || end != entry.c_str() + eq) {
+                GGML_LOG_WARN("%s: ignoring malformed general.tensor_types entry '%s'\n", __func__, entry.c_str());
+                continue;
+            }
+            const std::string name = entry.substr(eq + 1);
+            const enum ggml_type t = gguf_custom_type_from_name(name);
+            if (t == GGML_TYPE_COUNT) {
+                type_unknown.emplace((int32_t) id, name);
+            } else {
+                if ((int32_t) id != (int32_t) t) {
+                    GGML_LOG_INFO("%s: general.tensor_types: declared type id %ld = %s -> internal type %d\n",
+                        __func__, id, name.c_str(), (int) t);
+                }
+                type_remap.emplace((int32_t) id, t);
+            }
+        }
+    }
+
     // read the tensor info
     std::unordered_set<std::string> seen_tensor_names;
 
@@ -719,6 +765,22 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             ok = ok && gr.read(type);
             if (!ok) {
                 break;
+            }
+
+            // translate declared custom type ids (general.tensor_types, parsed above) before validation
+            {
+                const auto rit = type_remap.find(type);
+                if (rit != type_remap.end()) {
+                    type = (int32_t) rit->second;
+                } else {
+                    const auto uit = type_unknown.find(type);
+                    if (uit != type_unknown.end()) {
+                        GGML_LOG_ERROR("%s: tensor '%s' uses type '%s' (declared id %d), which this build does not support\n",
+                            __func__, info.t.name, uit->second.c_str(), (int) type);
+                        ok = false;
+                        break;
+                    }
+                }
             }
 
             // check that tensor type is within defined range

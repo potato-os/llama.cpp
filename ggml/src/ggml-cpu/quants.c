@@ -31,6 +31,14 @@ void quantize_row_q2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
     quantize_row_q2_0_ref(x, y, k);
 }
 
+void quantize_row_q4_sym16k(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_q4_sym16k_ref(x, (block_q4_sym16k *) y, k);
+}
+
+void quantize_row_qt_ms32k4(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_qt_ms32k4_ref(x, (block_qt_ms32k4 *) y, k);
+}
+
 void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q4_0_ref(x, y, k);
 }
@@ -174,6 +182,84 @@ void ggml_vec_dot_q1_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
         }
 
         sumf += d0 * sumi;
+    }
+
+    *s = sumf;
+}
+
+// Millie-format custom types. The SIMD kernels in arch/*/quants.c keep this integer-sum and float-accumulation
+// order, so their results match these generic versions bit for bit.
+void ggml_vec_dot_qt_ms32k4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QKT_MS32K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const int nb = n / QKT_MS32K;
+
+    const block_qt_ms32k4 * GGML_RESTRICT x = vx;
+    const block_q8_0      * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        int idx = 0; // sign index runs across the whole block
+        float acc = 0.0f;
+        for (int sb = 0; sb < QKT_MS32K_SUPER; ++sb) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i*QKT_MS32K_SUPER + sb];
+            const uint8_t sc = (sb & 1) ? (x[i].scales[sb >> 1] >> 4) : (x[i].scales[sb >> 1] & 0x0F);
+            int sumi = 0;
+            for (int j = 0; j < QKT_MS32K_SUB; ++j) {
+                const int bit = sb*QKT_MS32K_SUB + j;
+                if ((x[i].mask[bit >> 3] >> (bit & 7)) & 1) {
+                    sumi += ((x[i].signs[idx >> 3] >> (idx & 7)) & 1) ? -(int) yb->qs[j] : (int) yb->qs[j];
+                    idx++;
+                }
+            }
+            acc += (float) sc * GGML_CPU_FP16_TO_FP32(yb->d) * (float) sumi;
+        }
+        sumf += d * acc;
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_q4_sym16k_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK4_SYM16K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const int nb = n / QK4_SYM16K; // super-blocks; each spans 4 q8_0 blocks
+
+    const block_q4_sym16k * GGML_RESTRICT x = vx;
+    const block_q8_0      * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        float acc = 0.0f;
+        for (int t = 0; t < 4; ++t) { // q8_0 block t covers sub-blocks 2t and 2t+1
+            const block_q8_0 * GGML_RESTRICT yb = &y[i*4 + t];
+            const float d8h = 0.5f * GGML_CPU_FP16_TO_FP32(yb->d);
+            for (int h = 0; h < 2; ++h) {
+                const int sb = 2*t + h;
+                const uint8_t * qs = x[i].qs + sb*(QK4_SYM16K_SUB/2);
+                int sumi = 0;
+                // PAIRWISE nibbles: byte j = elems 2j (lo), 2j+1 (hi); doubling identity c - 7.5 = (2c - 15)/2
+                for (int j = 0; j < QK4_SYM16K_SUB/2; ++j) {
+                    const uint8_t b = qs[j];
+                    sumi += (2*(b & 0x0F) - 15) * yb->qs[16*h + 2*j    ];
+                    sumi += (2*(b >>   4) - 15) * yb->qs[16*h + 2*j + 1];
+                }
+                acc += d8h * (float) x[i].scales[sb] * (float) sumi;
+            }
+        }
+        sumf += d * acc;
     }
 
     *s = sumf;

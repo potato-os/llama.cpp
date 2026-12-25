@@ -108,6 +108,17 @@ GGML_API size_t quantize_mxfp4(const float * GGML_RESTRICT src, void * GGML_REST
 GGML_API size_t quantize_nvfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 GGML_API size_t quantize_f8_e4m3(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 
+// Millie-format custom types (layouts in ggml-common.h)
+GGML_API void quantize_row_q4_sym16k_ref(const float * GGML_RESTRICT x, block_q4_sym16k * GGML_RESTRICT y, int64_t k);
+GGML_API void quantize_row_qt_ms32k4_ref(const float * GGML_RESTRICT x, block_qt_ms32k4 * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_q4_sym16k(const block_q4_sym16k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_qt_ms32k4(const block_qt_ms32k4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void quantize_row_qt_ms128_ref(const float * GGML_RESTRICT x, block_qt_ms128 * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_qt_ms128(const block_qt_ms128 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API size_t quantize_qt_ms128(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+GGML_API size_t quantize_q4_sym16k(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+GGML_API size_t quantize_qt_ms32k4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+
 GGML_API void iq2xs_init_impl(enum ggml_type type);
 GGML_API void iq2xs_free_impl(enum ggml_type type);
 GGML_API void iq3xs_init_impl(int grid_size);

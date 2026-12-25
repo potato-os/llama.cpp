@@ -4188,3 +4188,300 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
+
+// ====================== Millie-format custom types (QT_MS32K4, Q4_SYM16K)
+
+#if defined(__AVX2__)
+// QT_MS32K4 sign deposit without PDEP (PDEP/PEXT are microcoded on AMD Zen 1/2). For a mask byte B, lane j of
+// qt_ms32k4_sign_bit[B] holds 1 << rank_j (rank of bit j among the set bits of B) when bit j is set, else 0.
+// ANDing it with a broadcast 8-bit window of the mask-order sign stream selects each kept weight's sign.
+// This is the ARM kernel's LUT; it yields the same signed q8 bytes as a PDEP deposit, so the integer sums and the
+// float accumulation order are those of the generic kernel.
+static const uint64_t qt_ms32k4_sign_bit[256] = {
+    0x0000000000000000ull, 0x0000000000000001ull, 0x0000000000000100ull, 0x0000000000000201ull,
+    0x0000000000010000ull, 0x0000000000020001ull, 0x0000000000020100ull, 0x0000000000040201ull,
+    0x0000000001000000ull, 0x0000000002000001ull, 0x0000000002000100ull, 0x0000000004000201ull,
+    0x0000000002010000ull, 0x0000000004020001ull, 0x0000000004020100ull, 0x0000000008040201ull,
+    0x0000000100000000ull, 0x0000000200000001ull, 0x0000000200000100ull, 0x0000000400000201ull,
+    0x0000000200010000ull, 0x0000000400020001ull, 0x0000000400020100ull, 0x0000000800040201ull,
+    0x0000000201000000ull, 0x0000000402000001ull, 0x0000000402000100ull, 0x0000000804000201ull,
+    0x0000000402010000ull, 0x0000000804020001ull, 0x0000000804020100ull, 0x0000001008040201ull,
+    0x0000010000000000ull, 0x0000020000000001ull, 0x0000020000000100ull, 0x0000040000000201ull,
+    0x0000020000010000ull, 0x0000040000020001ull, 0x0000040000020100ull, 0x0000080000040201ull,
+    0x0000020001000000ull, 0x0000040002000001ull, 0x0000040002000100ull, 0x0000080004000201ull,
+    0x0000040002010000ull, 0x0000080004020001ull, 0x0000080004020100ull, 0x0000100008040201ull,
+    0x0000020100000000ull, 0x0000040200000001ull, 0x0000040200000100ull, 0x0000080400000201ull,
+    0x0000040200010000ull, 0x0000080400020001ull, 0x0000080400020100ull, 0x0000100800040201ull,
+    0x0000040201000000ull, 0x0000080402000001ull, 0x0000080402000100ull, 0x0000100804000201ull,
+    0x0000080402010000ull, 0x0000100804020001ull, 0x0000100804020100ull, 0x0000201008040201ull,
+    0x0001000000000000ull, 0x0002000000000001ull, 0x0002000000000100ull, 0x0004000000000201ull,
+    0x0002000000010000ull, 0x0004000000020001ull, 0x0004000000020100ull, 0x0008000000040201ull,
+    0x0002000001000000ull, 0x0004000002000001ull, 0x0004000002000100ull, 0x0008000004000201ull,
+    0x0004000002010000ull, 0x0008000004020001ull, 0x0008000004020100ull, 0x0010000008040201ull,
+    0x0002000100000000ull, 0x0004000200000001ull, 0x0004000200000100ull, 0x0008000400000201ull,
+    0x0004000200010000ull, 0x0008000400020001ull, 0x0008000400020100ull, 0x0010000800040201ull,
+    0x0004000201000000ull, 0x0008000402000001ull, 0x0008000402000100ull, 0x0010000804000201ull,
+    0x0008000402010000ull, 0x0010000804020001ull, 0x0010000804020100ull, 0x0020001008040201ull,
+    0x0002010000000000ull, 0x0004020000000001ull, 0x0004020000000100ull, 0x0008040000000201ull,
+    0x0004020000010000ull, 0x0008040000020001ull, 0x0008040000020100ull, 0x0010080000040201ull,
+    0x0004020001000000ull, 0x0008040002000001ull, 0x0008040002000100ull, 0x0010080004000201ull,
+    0x0008040002010000ull, 0x0010080004020001ull, 0x0010080004020100ull, 0x0020100008040201ull,
+    0x0004020100000000ull, 0x0008040200000001ull, 0x0008040200000100ull, 0x0010080400000201ull,
+    0x0008040200010000ull, 0x0010080400020001ull, 0x0010080400020100ull, 0x0020100800040201ull,
+    0x0008040201000000ull, 0x0010080402000001ull, 0x0010080402000100ull, 0x0020100804000201ull,
+    0x0010080402010000ull, 0x0020100804020001ull, 0x0020100804020100ull, 0x0040201008040201ull,
+    0x0100000000000000ull, 0x0200000000000001ull, 0x0200000000000100ull, 0x0400000000000201ull,
+    0x0200000000010000ull, 0x0400000000020001ull, 0x0400000000020100ull, 0x0800000000040201ull,
+    0x0200000001000000ull, 0x0400000002000001ull, 0x0400000002000100ull, 0x0800000004000201ull,
+    0x0400000002010000ull, 0x0800000004020001ull, 0x0800000004020100ull, 0x1000000008040201ull,
+    0x0200000100000000ull, 0x0400000200000001ull, 0x0400000200000100ull, 0x0800000400000201ull,
+    0x0400000200010000ull, 0x0800000400020001ull, 0x0800000400020100ull, 0x1000000800040201ull,
+    0x0400000201000000ull, 0x0800000402000001ull, 0x0800000402000100ull, 0x1000000804000201ull,
+    0x0800000402010000ull, 0x1000000804020001ull, 0x1000000804020100ull, 0x2000001008040201ull,
+    0x0200010000000000ull, 0x0400020000000001ull, 0x0400020000000100ull, 0x0800040000000201ull,
+    0x0400020000010000ull, 0x0800040000020001ull, 0x0800040000020100ull, 0x1000080000040201ull,
+    0x0400020001000000ull, 0x0800040002000001ull, 0x0800040002000100ull, 0x1000080004000201ull,
+    0x0800040002010000ull, 0x1000080004020001ull, 0x1000080004020100ull, 0x2000100008040201ull,
+    0x0400020100000000ull, 0x0800040200000001ull, 0x0800040200000100ull, 0x1000080400000201ull,
+    0x0800040200010000ull, 0x1000080400020001ull, 0x1000080400020100ull, 0x2000100800040201ull,
+    0x0800040201000000ull, 0x1000080402000001ull, 0x1000080402000100ull, 0x2000100804000201ull,
+    0x1000080402010000ull, 0x2000100804020001ull, 0x2000100804020100ull, 0x4000201008040201ull,
+    0x0201000000000000ull, 0x0402000000000001ull, 0x0402000000000100ull, 0x0804000000000201ull,
+    0x0402000000010000ull, 0x0804000000020001ull, 0x0804000000020100ull, 0x1008000000040201ull,
+    0x0402000001000000ull, 0x0804000002000001ull, 0x0804000002000100ull, 0x1008000004000201ull,
+    0x0804000002010000ull, 0x1008000004020001ull, 0x1008000004020100ull, 0x2010000008040201ull,
+    0x0402000100000000ull, 0x0804000200000001ull, 0x0804000200000100ull, 0x1008000400000201ull,
+    0x0804000200010000ull, 0x1008000400020001ull, 0x1008000400020100ull, 0x2010000800040201ull,
+    0x0804000201000000ull, 0x1008000402000001ull, 0x1008000402000100ull, 0x2010000804000201ull,
+    0x1008000402010000ull, 0x2010000804020001ull, 0x2010000804020100ull, 0x4020001008040201ull,
+    0x0402010000000000ull, 0x0804020000000001ull, 0x0804020000000100ull, 0x1008040000000201ull,
+    0x0804020000010000ull, 0x1008040000020001ull, 0x1008040000020100ull, 0x2010080000040201ull,
+    0x0804020001000000ull, 0x1008040002000001ull, 0x1008040002000100ull, 0x2010080004000201ull,
+    0x1008040002010000ull, 0x2010080004020001ull, 0x2010080004020100ull, 0x4020100008040201ull,
+    0x0804020100000000ull, 0x1008040200000001ull, 0x1008040200000100ull, 0x2010080400000201ull,
+    0x1008040200010000ull, 0x2010080400020001ull, 0x2010080400020100ull, 0x4020100800040201ull,
+    0x1008040201000000ull, 0x2010080402000001ull, 0x2010080402000100ull, 0x4020100804000201ull,
+    0x2010080402010000ull, 0x4020100804020001ull, 0x4020100804020100ull, 0x8040201008040201ull,
+};
+
+static inline __m256i qt_ms32k4_signs_avx2(uint32_t m, uint32_t win, __m256i byte_shuf) {
+    // byte popcounts of m, inclusive byte prefixes (total <= 32: no carry)
+    uint32_t c = m - ((m >> 1) & 0x55555555u);
+    c = (c & 0x33333333u) + ((c >> 2) & 0x33333333u);
+    c = (c + (c >> 4)) & 0x0F0F0F0Fu;
+    const uint32_t pre = c * 0x01010101u;
+    // per-byte 8-bit sign windows (consecutive ranks)
+    const uint32_t W = (win & 0xFFu)
+                     | (((win >> ( pre        & 255)) & 0xFFu) <<  8)
+                     | (((win >> ((pre >>  8) & 255)) & 0xFFu) << 16)
+                     | (((win >> ((pre >> 16) & 255)) & 0xFFu) << 24);
+    const __m256i P  = _mm256_setr_epi64x((long long) qt_ms32k4_sign_bit[ m        & 0xFF],
+                                          (long long) qt_ms32k4_sign_bit[(m >>  8) & 0xFF],
+                                          (long long) qt_ms32k4_sign_bit[(m >> 16) & 0xFF],
+                                          (long long) qt_ms32k4_sign_bit[ m >> 24        ]);
+    const __m256i Wv   = _mm256_shuffle_epi8(_mm256_set1_epi32((int) W), byte_shuf);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i z    = _mm256_cmpeq_epi8(P, zero);                         // 0xFF: dropped weight
+    const __m256i pos  = _mm256_cmpeq_epi8(_mm256_and_si256(Wv, P), zero);   // 0xFF: sign bit clear (or dropped)
+    const __m256i neg  = _mm256_xor_si256(pos, _mm256_set1_epi8((char) -1)); // kept and negative
+    // +1 kept and positive, -1 kept and negative, 0 dropped
+    return _mm256_or_si256(_mm256_andnot_si256(z, _mm256_set1_epi8(1)), neg);
+}
+#endif
+
+#if defined(__AVX2__) && defined(__BMI2__)
+// Millie's original deposit: PDEP the sign window onto the non-zero positions, expand mask and sign words to bytes.
+// Same signed bytes as the LUT form. Fast on Intel since Haswell and AMD Zen 3+, microcoded (slow) on AMD Zen 1/2.
+static inline __m256i qt_ms32k4_signs_pdep_avx2(uint32_t m, uint32_t win, __m256i byte_shuf) {
+    const __m256i bit_masks = _mm256_setr_epi8(
+            1, 2, 4, 8, 16, 32, 64, (char) -128, 1, 2, 4, 8, 16, 32, 64, (char) -128,
+            1, 2, 4, 8, 16, 32, 64, (char) -128, 1, 2, 4, 8, 16, 32, 64, (char) -128);
+    const __m256i zero = _mm256_setzero_si256();
+    const uint32_t sx = _pdep_u32(win, m); // sign bit at each non-zero position
+    // mz = 0xFF where the weight is zero; sg = 0xFF where negative
+    const __m256i mz = _mm256_cmpeq_epi8(
+            _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int) m), byte_shuf), bit_masks), zero);
+    const __m256i sg = _mm256_xor_si256(_mm256_cmpeq_epi8(
+            _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int) sx), byte_shuf), bit_masks), zero),
+            _mm256_set1_epi8((char) -1));
+    // +1 kept and positive, -1 kept and negative, 0 dropped
+    return _mm256_or_si256(_mm256_andnot_si256(mz, _mm256_set1_epi8(1)), sg);
+}
+
+// PDEP unless the CPU is AMD family 17h/18h (Zen 1/Zen+/Zen 2, Hygon Dhyana), where it is microcoded.
+// GGML_QT_PDEP=0/1 forces the LUT / PDEP form. Both give bit-identical results.
+static int qt_ms32k4_use_pdep(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("GGML_QT_PDEP");
+        if (e) {
+            v = atoi(e) != 0;
+        } else {
+            int r[4] = { 0, 0, 0, 0 };
+#if defined(_MSC_VER)
+            __cpuid(r, 0);
+            const int vendor_amd = r[1] == 0x68747541 && r[3] == 0x69746e65 && r[2] == 0x444d4163; // "AuthenticAMD"
+            const int vendor_hygon = r[1] == 0x6f677948 && r[3] == 0x6e65476e && r[2] == 0x656e6975; // "HygonGenuine"
+            __cpuid(r, 1);
+#else
+            unsigned a, b, c, d;
+            __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+            const int vendor_amd = b == 0x68747541 && d == 0x69746e65 && c == 0x444d4163;
+            const int vendor_hygon = b == 0x6f677948 && d == 0x6e65476e && c == 0x656e6975;
+            __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+            r[0] = (int) a;
+#endif
+            const int base = (r[0] >> 8) & 0xF;
+            const int family = base == 0xF ? base + ((r[0] >> 20) & 0xFF) : base;
+            v = !((vendor_amd || vendor_hygon) && (family == 0x17 || family == 0x18));
+        }
+    }
+    return v;
+}
+#endif
+
+#if defined(__AVX2__)
+static inline void qt_ms32k4_dot_avx2(const int nb, float * GGML_RESTRICT s, const block_qt_ms32k4 * GGML_RESTRICT x,
+        const block_q8_0 * GGML_RESTRICT y, const int use_pdep) {
+    const __m256i ones_8  = _mm256_set1_epi8(1);
+    const __m256i ones_16 = _mm256_set1_epi16(1);
+    const __m256i byte_shuf = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+            2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+#if !defined(__BMI2__)
+    UNUSED(use_pdep);
+#endif
+
+    __m256 acc = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const block_q8_0 * GGML_RESTRICT yb = &y[i * QKT_MS32K_SUPER];
+
+        uint32_t m32[QKT_MS32K_SUPER];
+        memcpy(m32, x[i].mask, sizeof(m32));
+        uint64_t s64[2];
+        memcpy(s64, x[i].signs, sizeof(s64));
+
+        uint32_t start = 0; // running sign index across the block
+
+        __m256 acc_sb = _mm256_setzero_ps();
+        for (int sb = 0; sb < QKT_MS32K_SUPER; ++sb) {
+            const uint32_t m = m32[sb];
+
+            // up to 32 sign bits starting at bit `start` of the 128-bit field
+            uint32_t sw;
+            if (start >= 64) {
+                sw = (uint32_t) (s64[1] >> ((start - 64) & 63)); // &63: start==128 only with m==0
+            } else if (start == 0) {
+                sw = (uint32_t) s64[0];
+            } else {
+                sw = (uint32_t) ((s64[0] >> start) | (s64[1] << (64 - start)));
+            }
+
+            __m256i q;
+#if defined(__BMI2__)
+            if (use_pdep) {
+                q = qt_ms32k4_signs_pdep_avx2(m, sw, byte_shuf);
+            } else
+#endif
+            {
+                q = qt_ms32k4_signs_avx2(m, sw, byte_shuf);
+            }
+            const __m256i qy  = _mm256_loadu_si256((const __m256i *) yb[sb].qs);
+            const __m256i sy  = _mm256_sign_epi8(qy, q);
+            start += (uint32_t) __builtin_popcount(m);
+
+            const __m256i s32 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones_8, sy), ones_16);
+
+            const uint8_t sc = (sb & 1) ? (x[i].scales[sb >> 1] >> 4) : (x[i].scales[sb >> 1] & 0x0F);
+            const float f = (float) sc * GGML_CPU_FP16_TO_FP32(yb[sb].d);
+            acc_sb = _mm256_fmadd_ps(_mm256_set1_ps(f), _mm256_cvtepi32_ps(s32), acc_sb);
+        }
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), acc_sb, acc);
+    }
+
+    *s = hsum_float_8(acc);
+}
+#endif
+
+// Ternary mask+sign (QT_MS32K4): per sub-block, take the 32-bit window of the sign stream at the running sign index
+// (start = prefix popcount of the mask; the sign index runs across the WHOLE block), expand it to signed bytes (PDEP
+// or LUT deposit, see above), sign the q8 bytes, and sum. All integer until the per-sub-block sc*d8 multiply,
+// matching the generic accumulation order. The sign field is read as two fixed in-block uint64 loads, never as a
+// shifting window from memory, which could overread the tensor's last block.
+void ggml_vec_dot_qt_ms32k4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QKT_MS32K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+#if defined(__AVX2__)
+    const int nb = n / QKT_MS32K;
+#if defined(__BMI2__)
+    if (qt_ms32k4_use_pdep()) {
+        qt_ms32k4_dot_avx2(nb, s, (const block_qt_ms32k4 *) vx, (const block_q8_0 *) vy, 1);
+        return;
+    }
+#endif
+    qt_ms32k4_dot_avx2(nb, s, (const block_qt_ms32k4 *) vx, (const block_q8_0 *) vy, 0);
+#else
+    ggml_vec_dot_qt_ms32k4_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+// Q4_SYM16K: PAIRWISE nibbles interleaved back to sequential order with unpacklo/hi; the doubling identity
+// (c - 7.5 = (2c - 15)/2) keeps codes in int8; per-sub int8 scales applied as an 8-lane float vector
+// (lanes 0-3 = even sub-block, 4-7 = odd).
+void ggml_vec_dot_q4_sym16k_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK4_SYM16K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+#if defined(__AVX2__)
+    const int nb = n / QK4_SYM16K;
+
+    const block_q4_sym16k * GGML_RESTRICT x = vx;
+    const block_q8_0      * GGML_RESTRICT y = vy;
+
+    const __m128i m4      = _mm_set1_epi8(0x0F);
+    const __m256i m15     = _mm256_set1_epi8(15);
+    const __m256i ones_16 = _mm256_set1_epi16(1);
+
+    __m256 acc = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+
+        for (int t = 0; t < QK4_SYM16K_SUPER/2; ++t) { // q8_0 block t = sub-blocks 2t, 2t+1
+            const __m128i q  = _mm_loadu_si128((const __m128i *) (x[i].qs + 16*t));
+            const __m128i lo = _mm_and_si128(q, m4);                        // elems 0,2,..,30
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(q, 4), m4);     // elems 1,3,..,31
+            const __m128i il = _mm_unpacklo_epi8(lo, hi);                   // elems 0..15
+            const __m128i ih = _mm_unpackhi_epi8(lo, hi);                   // elems 16..31
+            const __m256i c  = MM256_SET_M128I(ih, il);
+            const __m256i w2 = _mm256_sub_epi8(_mm256_add_epi8(c, c), m15); // 2c-15, odd, +-15
+
+            const __m256i qy  = _mm256_loadu_si256((const __m256i *) y[i*QK4_SYM16K_SUPER/2 + t].qs);
+            const __m256i aw  = _mm256_sign_epi8(w2, w2); // |w2|
+            const __m256i sy  = _mm256_sign_epi8(qy, w2); // y * sign(w2)
+            const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sy), ones_16);
+
+            const float d8h = 0.5f * GGML_CPU_FP16_TO_FP32(y[i*QK4_SYM16K_SUPER/2 + t].d);
+            const float fe  = d * d8h * (float) x[i].scales[2*t    ];
+            const float fo  = d * d8h * (float) x[i].scales[2*t + 1];
+            const __m256 sc = _mm256_set_m128(_mm_set1_ps(fo), _mm_set1_ps(fe));
+            acc = _mm256_fmadd_ps(sc, _mm256_cvtepi32_ps(p32), acc);
+        }
+    }
+
+    *s = hsum_float_8(acc);
+#else
+    ggml_vec_dot_q4_sym16k_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}

@@ -260,7 +260,13 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        // 44-54 and 56: not assigned here. Millie-format files use 55 and 57
+        // (see general.tensor_types in gguf.cpp); the ids below match Millie's.
+        GGML_TYPE_Q4_SYM16K = 55, // Q4_sym_g16_sq8_sg8: 4-bit symmetric, 16-weight groups, int8 sub-scales, fp16 super-scale per 8 groups
+        GGML_TYPE_QT_MS32K4 = 57, // Qt_sym_ms_g32_sq4_sg8: ternary mask+sign, 128 non-zeros per 256 weights, 4-bit sub-scales per 32, fp16 super-scale
+        // 58 and 59: taken or free in Millie's runtime (58 = Q4_SYM16F there); not assigned here
+        GGML_TYPE_QT_MS128  = 60, // Qt_sym_ms_g128_f16: ternary mask+sign, 64 non-zeros per 128 weights, one fp16 scale (n-gram table rows)
+        GGML_TYPE_COUNT   = 61,
     };
 
     // [TAG_GGML_PREC]

@@ -221,6 +221,173 @@ void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+// Millie-format custom types (QT_MS32K4, Q4_SYM16K), NEON kernels from the Millie runtime.
+#if defined(__ARM_NEON)
+// Each lane contains the bit selecting its packed sign, or zero for a zero
+// weight. Precomputing 1 << rank avoids variable vector shifts in the dot.
+static uint64_t tern_sign_bit[256];
+__attribute__((constructor)) static void tern_sign_bit_init(void) {
+    for (int B = 0; B < 256; ++B) {
+        uint64_t pat = 0;
+        int rank = 0;
+        for (int j = 0; j < 8; ++j) {
+            const uint64_t v = (B >> j) & 1 ? (1ull << rank) : 0;
+            pat |= v << (8*j);
+            rank += (B >> j) & 1;
+        }
+        tern_sign_bit[B] = pat;
+    }
+}
+#endif
+
+void ggml_vec_dot_qt_ms32k4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QKT_MS32K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+
+#if defined(__ARM_NEON)
+    const int nb = n / QKT_MS32K;
+    const block_qt_ms32k4 * GGML_RESTRICT x = vx;
+    const block_q8_0      * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+
+        uint64_t s_lo, s_hi; // the whole 128-bit sign field
+        memcpy(&s_lo, x[i].signs,     8);
+        memcpy(&s_hi, x[i].signs + 8, 8);
+
+        unsigned start = 0; // running sign index across the block
+        float32x4_t accv = vdupq_n_f32(0.0f);
+        // Keep the dot/scale arrays in registers and expose independent loads.
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (int g4 = 0; g4 < 2; ++g4) { // two groups of 4 sub-blocks
+            int32x4_t p[4];
+            float sc4[4], d84[4];
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+            for (int t = 0; t < 4; ++t) {
+                const int sb = 4*g4 + t;
+                const block_q8_0 * GGML_RESTRICT yb = &y[i*QKT_MS32K_SUPER + sb];
+                sc4[t] = (float)((sb & 1) ? (x[i].scales[sb >> 1] >> 4) : (x[i].scales[sb >> 1] & 0x0F));
+                d84[t] = GGML_CPU_FP16_TO_FP32(yb->d);
+
+                uint32_t m;
+                memcpy(&m, x[i].mask + 4*sb, 4);
+                if (m == 0) {
+                    p[t] = vdupq_n_s32(0); // fully-zero sub-block (common in layer 0)
+                    continue;
+                }
+
+                // 32-bit sign window from bit `start` (m != 0 => start < 128)
+                const uint32_t win = (uint32_t)(start < 64
+                    ? ((s_lo >> start) | (start ? (s_hi << (64 - start)) : 0))
+                    : (s_hi >> (start - 64)));
+
+                const uint32_t mA = m & 0xff, mB = (m >> 8) & 0xff, mC = (m >> 16) & 0xff, mD = m >> 24;
+                // One vector count for all four bytes. Multiplication forms
+                // inclusive byte prefixes; the total is at most 32, so no carry.
+                const uint32_t counts = vget_lane_u32(vreinterpret_u32_u8(vcnt_u8(vcreate_u8(m))), 0) * 0x01010101u;
+
+                // per-byte 8-bit sign windows (consecutive ranks)
+                const uint8_t w0 = (uint8_t)win;
+                const uint8_t w1 = (uint8_t)(win >> (counts & 255));
+                const uint8_t w2 = (uint8_t)(win >> ((counts >> 8) & 255));
+                const uint8_t w3 = (uint8_t)(win >> ((counts >> 16) & 255));
+                const uint8x16_t winv0 = vcombine_u8(vdup_n_u8(w0), vdup_n_u8(w1));
+                const uint8x16_t winv1 = vcombine_u8(vdup_n_u8(w2), vdup_n_u8(w3));
+                const uint8x16_t P0 = vcombine_u8(vcreate_u8(tern_sign_bit[mA]), vcreate_u8(tern_sign_bit[mB]));
+                const uint8x16_t P1 = vcombine_u8(vcreate_u8(tern_sign_bit[mC]), vcreate_u8(tern_sign_bit[mD]));
+                const uint8x16_t mFF0 = vtstq_u8(P0, P0);
+                const uint8x16_t mFF1 = vtstq_u8(P1, P1);
+                const uint8x16_t sFF0 = vtstq_u8(winv0, P0);
+                const uint8x16_t sFF1 = vtstq_u8(winv1, P1);
+                // Boolean lanes are 0/-1: 2*negative - nonzero gives -1/0/+1.
+                const int8x16_t q0 = vreinterpretq_s8_u8(vsubq_u8(vaddq_u8(sFF0, sFF0), mFF0));
+                const int8x16_t q1 = vreinterpretq_s8_u8(vsubq_u8(vaddq_u8(sFF1, sFF1), mFF1));
+
+                int32x4_t pt = ggml_vdotq_s32(vdupq_n_s32(0), q0, vld1q_s8(yb->qs));
+                p[t] = ggml_vdotq_s32(pt, q1, vld1q_s8(yb->qs + 16));
+
+                start += counts >> 24;
+            }
+            const int32x4_t grp = vpaddq_s32(vpaddq_s32(p[0], p[1]), vpaddq_s32(p[2], p[3]));
+            accv = vfmaq_f32(accv, vcvtq_f32_s32(grp), vmulq_f32(vld1q_f32(sc4), vld1q_f32(d84)));
+        }
+        sumf += d * vaddvq_f32(accv);
+    }
+    *s = sumf;
+#else
+    ggml_vec_dot_qt_ms32k4_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_q4_sym16k_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK4_SYM16K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+
+#if defined(__ARM_NEON)
+    const int nb = n / QK4_SYM16K;
+
+    const block_q4_sym16k * GGML_RESTRICT x = vx;
+    const block_q8_0      * GGML_RESTRICT y = vy;
+
+    // signed odd levels 2c-15 for c=0..15 (doubling identity; 0.5 folded into scale)
+    static const int8_t klut[16] = { -15, -13, -11, -9, -7, -5, -3, -1, 1, 3, 5, 7, 9, 11, 13, 15 };
+    const int8x16_t  lut = vld1q_s8(klut);
+    const uint8x16_t m4b = vdupq_n_u8(0x0F);
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        float32x4_t accv = vdupq_n_f32(0.0f);
+
+        int32x4_t p[4];
+        float d8h[4];
+        for (int t = 0; t < 4; ++t) { // q8_0 block t covers sub-blocks 2t, 2t+1
+            const uint8x16_t q = vld1q_u8(x[i].qs + 16*t);
+            // lo nibbles = even elements, hi = odd (pairwise packing)
+            const int8x16_t we = vqtbl1q_s8(lut, vandq_u8  (q, m4b));
+            const int8x16_t wo = vqtbl1q_s8(lut, vshrq_n_u8(q, 4));
+
+            const int8x16x2_t yv = vld2q_s8(y[i*4 + t].qs); // deinterleave: even/odd elems
+
+            int32x4_t pt = ggml_vdotq_s32(vdupq_n_s32(0), we, yv.val[0]);
+            pt = ggml_vdotq_s32(pt, wo, yv.val[1]);
+            p[t] = pt; // lanes: [sub(2t) a, sub(2t) b, sub(2t+1) a, sub(2t+1) b]
+
+            d8h[t] = 0.5f * GGML_CPU_FP16_TO_FP32(y[i*4 + t].d);
+        }
+
+        // per-sub sums: [s0,s1,s2,s3] and [s4,s5,s6,s7]
+        const int32x4_t g0 = vpaddq_s32(p[0], p[1]);
+        const int32x4_t g1 = vpaddq_s32(p[2], p[3]);
+
+        const int16x8_t sc16 = vmovl_s8(vld1_s8(x[i].scales));
+        const float32x4_t sc0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16 (sc16)));
+        const float32x4_t sc1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sc16)));
+
+        const float32x4_t d80 = { d8h[0], d8h[0], d8h[1], d8h[1] };
+        const float32x4_t d81 = { d8h[2], d8h[2], d8h[3], d8h[3] };
+
+        accv = vfmaq_f32(accv, vcvtq_f32_s32(g0), vmulq_f32(sc0, d80));
+        accv = vfmaq_f32(accv, vcvtq_f32_s32(g1), vmulq_f32(sc1, d81));
+
+        sumf += d * vaddvq_f32(accv);
+    }
+
+    *s = sumf;
+#else
+    ggml_vec_dot_q4_sym16k_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK2_0;
     const int nb = n / qk;

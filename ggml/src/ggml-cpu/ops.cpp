@@ -5586,6 +5586,9 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_Q4_SYM16K:
+        case GGML_TYPE_QT_MS32K4:
+        case GGML_TYPE_QT_MS128:
             {
                 ggml_compute_forward_get_rows_q(params, dst);
             } break;
@@ -6299,6 +6302,9 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_I32:
         case GGML_TYPE_I64:
         case GGML_TYPE_F64:
+        case GGML_TYPE_Q4_SYM16K:
+        case GGML_TYPE_QT_MS32K4:
+        case GGML_TYPE_QT_MS128:
         case GGML_TYPE_COUNT:
             {
                 GGML_ABORT("fatal error");
