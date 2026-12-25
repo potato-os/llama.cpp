@@ -70,6 +70,13 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_IQ4_NL, GGML_PREC_Q8>(ctx, args, stream);
             break;
 // -----------------------------------------------------------------------
+        case GGML_TYPE_Q4_SYM16K:
+            mul_mat_q_case<GGML_TYPE_Q4_SYM16K, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_QT_MS32K4:
+            mul_mat_q_case<GGML_TYPE_QT_MS32K4, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+// -----------------------------------------------------------------------
         case GGML_TYPE_MXFP4:
             // src1 at Q4 uses the native FP4 instructions, which are Blackwell-only
             if (prec_src1 == GGML_PREC_Q4) {
@@ -430,6 +437,9 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 // -------------------------------------------------
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
+// -------------------------------------------------
+        case GGML_TYPE_Q4_SYM16K:
+        case GGML_TYPE_QT_MS32K4:
             mmq_supported = true;
             break;
         default:

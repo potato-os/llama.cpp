@@ -1818,3 +1818,150 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         x_u32_scale[i*sram_stride] = get_int_b4(bxi->d, 0);
     }
 }
+
+// ---- Millie-format types ----
+
+// Q4_SYM16K rides the signed-code q8_0_16 tile class (like IQ2_XS): per-16-element float scale in x_df, signed int8
+// codes in x_qs. The doubling identity keeps the codes integral: W = 0.5*d*sc*(2c - 15), codes odd +-15,
+// x_df = 0.5*d*sc. Tiles are canonical: int k holds elems 4k..4k+3, scale group = k/4. (Millie runtime loader.)
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q4_sym16k(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(x_gate);
+
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q4_SYM16K, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    // One thread per 16-elem sub-block; two 128-elem blocks per K iteration.
+    constexpr int threads_per_row = MMQ_ITER_K / QK4_SYM16K_SUB;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        // kbx0 is in 128-elem block units (blocks_per_iter = MMQ_ITER_K/qk = 2)
+        const block_q4_sym16k * bxi = (const block_q4_sym16k *) x + kbx0 + i*stride + kqsx/QK4_SYM16K_SUPER;
+        const int sb = kqsx % QK4_SYM16K_SUPER;
+
+        // PAIRWISE nibbles: byte j of the sub-block holds elems 2j (low), 2j+1 (high)
+        const uint8_t * qs = bxi->qs + sb*(QK4_SYM16K_SUB/2);
+
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int b0 = qs[2*l + 0];
+            const int b1 = qs[2*l + 1];
+            const int c  = (b0 & 0x0F) | ((b0 >> 4) << 8) | ((b1 & 0x0F) << 16) | ((b1 >> 4) << 24);
+            const int x_qs_k = __vsub4(c << 1, 0x0F0F0F0F);   // bytes: 2c - 15, odd, +-15
+            const int k = 4*kqsx + l;
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+            x_qs[i*sram_stride           + k] = x_qs_k;
+#else
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + k] = x_qs_k;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        }
+
+        const float df = 0.5f * __half2float(bxi->d) * (float) bxi->scales[sb];
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_df[i*sram_stride                             + kqsx] = df;
+#else
+        x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + kqsx] = df;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+}
+
+// QT_MS32K4 uses Q8_0 tiles: signed codes -1/0/+1 and one float scale per 32 values. One thread per 16-elem group,
+// 16 threads per 256-elem row: the running sign start is an exclusive prefix popcount of the row's 16-bit mask words,
+// done as a 16-lane segmented warp scan; even lanes write the shared scale.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_qt_ms32k4(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(x_gate);
+
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_QT_MS32K4, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    constexpr int threads_per_row = MMQ_ITER_K / 16;
+    static_assert(threads_per_row == 16, "QT_MS32K4 tile loader assumes 16 threads per 256-elem row");
+    static_assert(warp_size % threads_per_row == 0, "QT_MS32K4 tile loader: warp size must be a multiple of 16");
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_qt_ms32k4 * bxi = (const block_qt_ms32k4 *) x + kbx0 + i*stride;
+
+        const int bits16 = ((const uint16_t *) bxi->mask)[kqsx];      // mask of elems 16*kqsx .. +15
+        const int own    = __popc(bits16);
+        int incl = own;
+#pragma unroll
+        for (int o = 1; o < threads_per_row; o <<= 1) {
+            const int t = __shfl_up_sync(0xFFFFFFFF, incl, o, threads_per_row);
+            if (kqsx >= o) {
+                incl += t;
+            }
+        }
+        const int start = incl - own;
+
+        const uint16_t * s16 = (const uint16_t *) bxi->signs;
+        const int si = start >> 4;
+        uint32_t sw = ((uint32_t) s16[min(si, 7)] | ((uint32_t) s16[min(si + 1, 7)] << 16)) >> (start & 15);
+
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int x_qs_k = qt_ms32k4_lanes((bits16 >> (4*l)) & 0x0F, sw);
+            const int k = 4*kqsx + l;
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+            x_qs[i*sram_stride           + k] = x_qs_k;
+#else
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + k] = x_qs_k;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        }
+
+        const int sb = kqsx / 2;
+        const uint8_t sc = (sb & 1) ? (bxi->scales[sb >> 1] >> 4) : (bxi->scales[sb >> 1] & 0x0F);
+        const float df = __half2float(bxi->d) * (float) sc;
+
+        if ((kqsx & 1) == 0) {
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+            x_df[i*sram_stride                           + sb] = df;
+#else
+            x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + sb] = df;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        }
+    }
+}

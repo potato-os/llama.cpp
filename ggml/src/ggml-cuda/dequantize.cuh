@@ -43,6 +43,51 @@ static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const in
     v.y = (c1 - 1) * d;
 }
 
+static __device__ __forceinline__ void dequantize_q4_sym16k(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_q4_sym16k * x = (const block_q4_sym16k *) vx;
+
+    // pair (elem iqs, elem iqs+64), iqs in [0,64); PAIRWISE nibbles: byte j
+    // of a sub-block holds elems 2j (low) and 2j+1 (high)
+    const float d = __half2float(x[ib].d);
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int j  = iqs + 64*p;
+        const int s  = j / QK4_SYM16K_SUB;
+        const int jj = j % QK4_SYM16K_SUB;
+        const uint8_t b = x[ib].qs[s*(QK4_SYM16K_SUB/2) + jj/2];
+        const int q = (jj & 1) ? (b >> 4) : (b & 0x0F);
+        const float w = ((float) q - 7.5f) * d * (float) x[ib].scales[s];
+        if (p == 0) { v.x = w; } else { v.y = w; }
+    }
+}
+
+static __device__ __forceinline__ void dequantize_qt_ms32k4(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_qt_ms32k4 * x = (const block_qt_ms32k4 *) vx;
+
+    // pair (elem iqs, elem iqs+128), iqs in [0,128); the sign index of a kept weight is the number of
+    // kept weights before it in the block (mask order)
+    const uint16_t * m16 = (const uint16_t *) x[ib].mask; // blocks are 2-byte aligned
+    const float d = __half2float(x[ib].d);
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int j = iqs + 128*p;
+        const int s = j / QKT_MS32K_SUB;
+        int idx = 0;
+        for (int t = 0; t < j/16; ++t) {
+            idx += __popc(m16[t]);
+        }
+        const uint32_t mw = m16[j/16];
+        idx += __popc(mw & ((1u << (j % 16)) - 1u));
+        float w = 0.0f;
+        if ((mw >> (j % 16)) & 1) {
+            const uint8_t sc = (s & 1) ? (x[ib].scales[s >> 1] >> 4) : (x[ib].scales[s >> 1] & 0x0F);
+            const float ds = d * (float) sc;
+            w = ((x[ib].signs[idx >> 3] >> (idx & 7)) & 1) ? -ds : ds;
+        }
+        if (p == 0) { v.x = w; } else { v.y = w; }
+    }
+}
+
 static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q4_0 * x = (const block_q4_0 *) vx;
 

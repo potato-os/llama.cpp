@@ -1167,6 +1167,25 @@ struct ggml_cuda_type_traits<GGML_TYPE_Q2_0> {
     static constexpr int bs = sizeof(block_q2_0);
 };
 
+// Millie-format Q4_SYM16K: 128-elem blocks of 8 x 16-elem sub-blocks; two 32-bit words of codes per sub-block.
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_Q4_SYM16K> {
+    static constexpr int qk = QK4_SYM16K;
+    static constexpr int qr = QR4_SYM16K;
+    static constexpr int qi = QI4_SYM16K;
+    static constexpr int bs = sizeof(block_q4_sym16k);
+};
+
+// Millie-format QT_MS32K4 (ternary mask+sign, 256-elem block of 8 x 32-elem sub-blocks): qi = 8 so that one MMVQ
+// lane handles one sub-block, which lines up with exactly one q8_1 block.
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_QT_MS32K4> {
+    static constexpr int qk = QKT_MS32K;
+    static constexpr int qr = 8;
+    static constexpr int qi = QKT_MS32K / (4 * 8);
+    static constexpr int bs = sizeof(block_qt_ms32k4);
+};
+
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q4_0> {
     static constexpr int qk = QK4_0;

@@ -1,5 +1,6 @@
 #include "convert.cuh"
 #include "dequantize.cuh"
+#include "vecdotq.cuh"  // QT_MS32K4 sign-window helper, get_int_b2
 
 #include <cstdint>
 
@@ -88,6 +89,78 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
     GGML_UNUSED_VARS(vx, y, k, rows, n_rows);
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+}
+
+// Millie-format types: one thread per sub-block.
+template<typename dst_t>
+static __global__ void dequantize_block_q4_sym16k(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t nsub) {
+    const int64_t is = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (is >= nsub) {
+        return;
+    }
+    const int64_t ib = is / QK4_SYM16K_SUPER;
+    const int     s  = is % QK4_SYM16K_SUPER;
+    const block_q4_sym16k * x = (const block_q4_sym16k *)vx + ib;
+
+    const float ds = __half2float(x->d) * (float) x->scales[s];
+
+    // PAIRWISE nibbles: byte j holds elems 2j (low) and 2j+1 (high)
+    const uint8_t * qs = x->qs + s*(QK4_SYM16K_SUB/2);
+    dst_t * y = yy + ib*QK4_SYM16K + s*QK4_SYM16K_SUB;
+    #pragma unroll
+    for (int j = 0; j < QK4_SYM16K_SUB/2; ++j) {
+        const uint8_t b = qs[j];
+        y[2*j    ] = ggml_cuda_cast<dst_t>(((float)(b & 0x0F) - 7.5f) * ds);
+        y[2*j + 1] = ggml_cuda_cast<dst_t>(((float)(b >>   4) - 7.5f) * ds);
+    }
+}
+
+template<typename dst_t>
+static void dequantize_row_q4_sym16k_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int64_t nsub = k / QK4_SYM16K_SUB;
+    const int threads = 256;
+    const int64_t blocks = (nsub + threads - 1) / threads;
+    dequantize_block_q4_sym16k<<<blocks, threads, 0, stream>>>(vx, y, nsub);
+}
+
+template<typename dst_t>
+static __global__ void dequantize_block_qt_ms32k4(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t nsub) {
+    const int64_t is = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (is >= nsub) {
+        return;
+    }
+    const int64_t ib = is / QKT_MS32K_SUPER;
+    const int     s  = is % QKT_MS32K_SUPER;
+    const block_qt_ms32k4 * x = (const block_qt_ms32k4 *)vx + ib;
+
+    int start = 0;
+    for (int t = 0; t < s; ++t) {
+        start += __popc(get_int_b2(x->mask, t));
+    }
+    const int m  = get_int_b2(x->mask, s);
+    uint32_t  sw = qt_ms32k4_sign_window(x, start);
+
+    const uint8_t sc = (s & 1) ? (x->scales[s >> 1] >> 4) : (x->scales[s >> 1] & 0x0F);
+    const float ds = __half2float(x->d) * (float) sc;
+
+    dst_t * y = yy + ib*QKT_MS32K + s*QKT_MS32K_SUB;
+    #pragma unroll
+    for (int j = 0; j < QKT_MS32K_SUB; ++j) {
+        float v = 0.0f;
+        if ((m >> j) & 1) {
+            v = (sw & 1) ? -ds : ds;
+            sw >>= 1;
+        }
+        y[j] = ggml_cuda_cast<dst_t>(v);
+    }
+}
+
+template<typename dst_t>
+static void dequantize_row_qt_ms32k4_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int64_t nsub = k / QKT_MS32K_SUB;
+    const int threads = 256;
+    const int64_t blocks = (nsub + threads - 1) / threads;
+    dequantize_block_qt_ms32k4<<<blocks, threads, 0, stream>>>(vx, y, nsub);
 }
 
 template<typename dst_t>
@@ -529,6 +602,10 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK1_0, QR1_0, dequantize_q1_0>;
         case GGML_TYPE_Q2_0:
             return dequantize_block_cont_cuda<QK2_0, QR2_0, dequantize_q2_0>;
+        case GGML_TYPE_Q4_SYM16K:
+            return dequantize_row_q4_sym16k_cuda;
+        case GGML_TYPE_QT_MS32K4:
+            return dequantize_row_qt_ms32k4_cuda;
         case GGML_TYPE_Q4_0:
             return dequantize_row_q4_0_cuda;
         case GGML_TYPE_Q4_1:
@@ -588,6 +665,10 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK1_0, QR1_0, dequantize_q1_0>;
         case GGML_TYPE_Q2_0:
             return dequantize_block_cont_cuda<QK2_0, QR2_0, dequantize_q2_0>;
+        case GGML_TYPE_Q4_SYM16K:
+            return dequantize_row_q4_sym16k_cuda;
+        case GGML_TYPE_QT_MS32K4:
+            return dequantize_row_qt_ms32k4_cuda;
         case GGML_TYPE_Q4_0:
             return dequantize_row_q4_0_cuda;
         case GGML_TYPE_Q4_1:
@@ -650,6 +731,10 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK1_0, QR1_0, dequantize_q1_0>;
         case GGML_TYPE_Q2_0:
             return dequantize_block_cont_cuda<QK2_0, QR2_0, dequantize_q2_0>;
+        case GGML_TYPE_Q4_SYM16K:
+            return dequantize_row_q4_sym16k_cuda;
+        case GGML_TYPE_QT_MS32K4:
+            return dequantize_row_qt_ms32k4_cuda;
         case GGML_TYPE_Q4_0:
             return dequantize_row_q4_0_cuda;
         case GGML_TYPE_Q4_1:
