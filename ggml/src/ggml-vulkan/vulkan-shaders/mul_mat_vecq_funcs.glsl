@@ -681,6 +681,133 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 }
 #endif
 
+// ---- Millie symmetric K-scale types. A 32-element sub-block is exactly one
+// q8_1 block, so ib indexes 32-wide blocks and iqs (0/1) picks the 16-element
+// half, as for the k-quants. Blocks are 2-byte aligned: codes are loaded through
+// the packed16 view and rebuilt into 32-bit words.
+//
+// Helpers: spread 1-bit / 4-bit fields of a small integer into the four bytes
+// of a word, then turn unsigned codes c into the odd integers 2c - m per byte
+// with a borrow-free (SWAR) subtraction. This keeps the -7.5 offset
+// integer-exact inside the int8 dot, exactly as the CUDA kernels do.
+#if defined(DATA_A_SYM)
+uint sym_spread1(uint n) {      // 4 bits of a nibble -> bytes
+    return (n * 0x00204081) & 0x01010101;
+}
+uint sym_spread4(uint u) {      // 4 nibbles of a 16-bit value -> bytes
+    u = (u | (u << 8)) & 0x00FF00FF;
+    return (u | (u << 4)) & 0x0F0F0F0F;
+}
+int32_t sym_signed(uint v, uint m) { // per byte: 2*v - m, bytes of 2*v must be < 128
+    return int32_t((((v << 1) | 0x80808080) - m) ^ 0x80808080);
+}
+#endif // DATA_A_SYM helpers
+
+#if defined(DATA_A_QT_MS32K4)
+// Ternary mask+sign, K_PER_ITER == 32: one tile covers a whole 32-weight
+// sub-block (= one q8_1 block; iqs is always 0). The sign index runs across
+// the whole 256-weight block: its start is the popcount of all preceding
+// mask words, and the signs are scattered onto the mask bits one nibble at a
+// time with the shared-memory table from types.glsl.
+struct a_tile {
+    i32vec4 q0;     // {-1,0,+1} bytes of elements  0..15 of the sub-block
+    i32vec4 q1;     // {-1,0,+1} bytes of elements 16..31
+    float dsc;      // d * sub-scale
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint ib_k = ib_a / 8;
+    const uint sb   = ib_a % 8;
+
+    // sign start = popcount of all mask words before this sub-block
+    uint start = 0;
+    [[unroll]] for (uint k = 0; k < 16; ++k) {
+        if (k < 2 * sb) {
+            start += bitCount(uint(data_a_packed16[ib_k].mask[k]));
+        }
+    }
+    const uint m0 = uint(data_a_packed16[ib_k].mask[2 * sb    ]);
+    const uint m1 = uint(data_a_packed16[ib_k].mask[2 * sb + 1]);
+
+    // up to 32 sign bits from bit `start` of the 128-bit sign field
+    const uint i  = start >> 4;
+    const uint sh = start & 15;
+    const uint lo = uint(data_a_packed16[ib_k].signs[min(i,      7u)])
+                 | (uint(data_a_packed16[ib_k].signs[min(i + 1u, 7u)]) << 16);
+    const uint hi =  uint(data_a_packed16[ib_k].signs[min(i + 2u, 7u)]);
+    uint sw = sh == 0 ? lo : ((lo >> sh) | (hi << (32 - sh)));
+
+    // scatter the signs onto the mask positions, nibble by nibble
+    uint sx0 = 0, sx1 = 0;
+    [[unroll]] for (uint nib = 0; nib < 4; ++nib) {
+        const uint mn = (m0 >> (4 * nib)) & 0xF;
+        sx0 |= tern_scatter4[(mn << 4) | (sw & 0xF)] << (4 * nib);
+        sw >>= bitCount(mn);
+    }
+    [[unroll]] for (uint nib = 0; nib < 4; ++nib) {
+        const uint mn = (m1 >> (4 * nib)) & 0xF;
+        sx1 |= tern_scatter4[(mn << 4) | (sw & 0xF)] << (4 * nib);
+        sw >>= bitCount(mn);
+    }
+
+    a_tile t;
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        // bytes: +1 at each non-zero, then -2 where negative => {-1, 0, +1}
+        const uint mm0 = sym_spread1((m0  >> (4 * l)) & 0xF);
+        const uint ss0 = sym_spread1((sx0 >> (4 * l)) & 0xF);
+        t.q0[l] = int32_t(((mm0 | 0x80808080u) - (ss0 + ss0)) ^ 0x80808080u);
+        const uint mm1 = sym_spread1((m1  >> (4 * l)) & 0xF);
+        const uint ss1 = sym_spread1((sx1 >> (4 * l)) & 0xF);
+        t.q1[l] = int32_t(((mm1 | 0x80808080u) - (ss1 + ss1)) ^ 0x80808080u);
+    }
+
+    const uint scb = uint(data_a[ib_k].scales[sb >> 1]);
+    const float sc = float((sb & 1) != 0 ? (scb >> 4) : (scb & 0xF));
+    t.dsc = float(data_a[ib_k].d) * sc;
+    return t;
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t sum = 0;
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        sum += dotPacked4x8EXT(t.q0[l], cache_b_qs[l]);
+        sum += dotPacked4x8EXT(t.q1[l], cache_b_qs[4 + l]);
+    }
+    return FLOAT_TYPE(t.dsc * float(cache_b_ds.x) * float(sum));
+}
+#endif
+
+#if defined(DATA_A_Q4_SYM16K)
+// 128-element blocks: 32-wide block ib_a covers sub-blocks 2*(ib_a%4) and +1,
+// and the 16-element half iqs is exactly one sub-block with its own scale.
+struct a_tile {
+    i32vec4 qs;     // 2c - 15 per byte, the 16 elements of one sub-block
+    float dsc;      // 0.5 * d * sub-scale
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint ib_k = ib_a / 4;
+    const uint s    = 2 * (ib_a % 4) + iqs;
+
+    a_tile t;
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        // pairwise nibbles: uint16 l of the sub-block = elems 4l..4l+3 in order
+        const uint u = uint(data_a_packed16[ib_k].qs[4 * s + l]);
+        t.qs[l] = sym_signed(sym_spread4(u), 0x0F0F0F0F); // 2c - 15
+    }
+    t.dsc = 0.5f * float(data_a[ib_k].d) * float(data_a[ib_k].scales[s]);
+    return t;
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t sum = 0;
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        sum += dotPacked4x8EXT(t.qs[l], cache_b_qs[l]);
+    }
+    return FLOAT_TYPE(t.dsc * float(cache_b_ds.x) * float(sum));
+}
+#endif
+
 // Non-hoisted path (legacy 4/8-bit types): reproduce the base per-column
 // load+dot without an indexed a_tile array.
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {

@@ -20,6 +20,9 @@
 #ifdef COOPMAT
 #extension GL_KHR_cooperative_matrix : enable
 #extension GL_KHR_memory_scope_semantics : enable
+#if defined(DATA_A_QT_MS32K4)
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #endif
 
 #if defined(COOPMAT) || defined(MUL_MAT_ID_USE_SUBGROUPS)
@@ -298,8 +301,15 @@ void main() {
     const uint LOAD_VEC_B_EFF = (ALIGNED != 0) ? LOAD_VEC_B : 1;
     const uint LOAD_VEC_BATCH_B = (ALIGNED != 0) ? 1 : 2;
 
-    const uint loadr_a = gl_LocalInvocationID.x % (BK / LOAD_VEC_A_EFF / LOAD_VEC_BATCH_A);
-    const uint loadc_a = gl_LocalInvocationID.x / (BK / LOAD_VEC_A_EFF / LOAD_VEC_BATCH_A);
+#if defined(COOPMAT) && defined(DATA_A_QT_MS32K4)
+    // The ternary superblock cache (mul_mm_funcs.glsl) shuffles within
+    // eight-lane groups, so the A-load lanes must follow subgroup order.
+    const uint load_tid_a = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+#else
+    const uint load_tid_a = gl_LocalInvocationID.x;
+#endif
+    const uint loadr_a = load_tid_a % (BK / LOAD_VEC_A_EFF / LOAD_VEC_BATCH_A);
+    const uint loadc_a = load_tid_a / (BK / LOAD_VEC_A_EFF / LOAD_VEC_BATCH_A);
     const uint loadr_b = gl_LocalInvocationID.x % (BK / LOAD_VEC_B_EFF / LOAD_VEC_BATCH_B);
     const uint loadc_b = gl_LocalInvocationID.x / (BK / LOAD_VEC_B_EFF / LOAD_VEC_BATCH_B);
 
@@ -399,6 +409,13 @@ void main() {
 #endif
 
     for (uint block = start_k; block < end_k; block += BK) {
+#if defined(COOPMAT) && defined(DATA_A_QT_MS32K4)
+        if (BK == 32 && gl_SubgroupSize >= 8 && (block == start_k || (block & 255u) == 0)) {
+            [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
+                prepare_tern_a(pos_a, loadr_a, loadc_a + l);
+            }
+        }
+#endif
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
         }

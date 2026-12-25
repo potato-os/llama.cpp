@@ -102,6 +102,19 @@ struct block_a_cache {
     int32_t qs[8];
     FLOAT_TYPEV2 d_scales;
 };
+#elif defined(DATA_A_QT_MS32K4)
+#define QUANT_R_MMQ 8
+struct block_a_cache {
+    int32_t qs[8];       // precomputed {-1,0,+1} bytes: scatter cost paid once
+                         // per tile load instead of per dot product
+    FLOAT_TYPE dsc;      // d * sub-scale
+};
+#elif defined(DATA_A_Q4_SYM16K)
+#define QUANT_R_MMQ 4
+struct block_a_cache {
+    uint32_t qs[4];      // raw pairwise nibbles: nibble n of word l = elem 8l+n
+    FLOAT_TYPEV2 dsc;    // 0.5 * d * sub-scale for the two 16-element sub-blocks
+};
 #endif
 
 struct block_b_cache

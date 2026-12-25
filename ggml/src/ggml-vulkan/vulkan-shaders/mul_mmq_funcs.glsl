@@ -688,6 +688,148 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+// ---- Millie symmetric K-scale types (see mul_mat_vecq_funcs.glsl for the
+// bit tricks). ib indexes 32-wide blocks; iqs picks the 16-element half. ----
+// Both produce signed int8 A values; with MMQ_SUDOT they are stored with the
+// +128 bias of mmq_a_store and the bias is removed with the B half sums.
+#if defined(DATA_A_SYM)
+uint sym_spread4(uint u) {
+    u = (u | (u << 8)) & 0x00FF00FF;
+    return (u | (u << 4)) & 0x0F0F0F0F;
+}
+uint sym_spread1(uint n) {
+    return (n * 0x00204081) & 0x01010101;
+}
+int32_t sym_signed(uint v, uint m) {
+    return int32_t((((v << 1) | 0x80808080) - m) ^ 0x80808080);
+}
+#endif
+
+#if defined(DATA_A_QT_MS32K4)
+// One thread per 32-weight sub-block (QUANT_R_MMQ == 8): prefix popcount,
+// sign window and scatter run once per tile load; the dot product is 8 plain
+// dp4a against precomputed {-1,0,+1} bytes. tern_scatter4 lives in shared
+// memory (types.glsl).
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+    if (is_in_bounds) {
+        const uint ib_k = ib / 8;
+        const uint sb   = ib % 8;
+
+        uint start = 0;
+        for (uint k = 0; k < 2 * sb; ++k) {
+            start += bitCount(uint(data_a_packed16[ib_k].mask[k]));
+        }
+        const uint m0 = uint(data_a_packed16[ib_k].mask[2 * sb    ]);
+        const uint m1 = uint(data_a_packed16[ib_k].mask[2 * sb + 1]);
+
+        const uint i  = start >> 4;
+        const uint sh = start & 15;
+        const uint lo = uint(data_a_packed16[ib_k].signs[min(i,      7u)])
+                     | (uint(data_a_packed16[ib_k].signs[min(i + 1u, 7u)]) << 16);
+        const uint hi =  uint(data_a_packed16[ib_k].signs[min(i + 2u, 7u)]);
+        uint sw = sh == 0 ? lo : ((lo >> sh) | (hi << (32 - sh)));
+
+        uint sx0 = 0, sx1 = 0;
+        [[unroll]] for (uint nib = 0; nib < 4; ++nib) {
+            const uint mn = (m0 >> (4 * nib)) & 0xF;
+            sx0 |= tern_scatter4[(mn << 4) | (sw & 0xF)] << (4 * nib);
+            sw >>= bitCount(mn);
+        }
+        [[unroll]] for (uint nib = 0; nib < 4; ++nib) {
+            const uint mn = (m1 >> (4 * nib)) & 0xF;
+            sx1 |= tern_scatter4[(mn << 4) | (sw & 0xF)] << (4 * nib);
+            sw >>= bitCount(mn);
+        }
+
+        [[unroll]] for (uint l = 0; l < 4; ++l) {
+            const uint mm0 = sym_spread1((m0  >> (4 * l)) & 0xF);
+            const uint ss0 = sym_spread1((sx0 >> (4 * l)) & 0xF);
+            buf_a[buf_ib].qs[l]     = mmq_a_store(int32_t(((mm0 | 0x80808080u) - (ss0 + ss0)) ^ 0x80808080u));
+            const uint mm1 = sym_spread1((m1  >> (4 * l)) & 0xF);
+            const uint ss1 = sym_spread1((sx1 >> (4 * l)) & 0xF);
+            buf_a[buf_ib].qs[4 + l] = mmq_a_store(int32_t(((mm1 | 0x80808080u) - (ss1 + ss1)) ^ 0x80808080u));
+        }
+
+        const uint scb = uint(data_a[ib_k].scales[sb >> 1]);
+        const float sc = float((sb & 1) != 0 ? (scb >> 4) : (scb & 0xF));
+        buf_a[buf_ib].dsc = FLOAT_TYPE(float(data_a[ib_k].d) * sc);
+    } else {
+        [[unroll]] for (uint l = 0; l < 8; ++l) {
+            buf_a[buf_ib].qs[l] = 0;
+        }
+        buf_a[buf_ib].dsc = FLOAT_TYPE(0.0f);
+    }
+}
+
+void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+    cache_a[reg_ib].dsc = buf_a[buf_ib].dsc;
+    [[unroll]] for (uint k = 0; k < 8; ++k) {
+        cache_a[reg_ib].qs[k] = buf_a[buf_ib].qs[k];
+    }
+}
+
+ACC_TYPE mmq_dot_product(const uint ib_a) {
+    int32_t sum = 0;
+    [[unroll]] for (uint k = 0; k < 8; ++k) {
+        sum += mmq_dot(cache_a[ib_a].qs[k], cache_b.qs[k]);
+    }
+    if (MMQ_SUDOT) {
+        sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
+    }
+    return ACC_TYPE(float(cache_b.ds.x) * float(cache_a[ib_a].dsc) * float(sum));
+}
+#endif
+
+#if defined(DATA_A_Q4_SYM16K)
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+    if (is_in_bounds) {
+        // 128-element blocks; the 16-element half iqs is sub-block s with its own scale
+        const uint ib_k = ib / 4;
+        const uint s    = 2 * (ib % 4) + iqs;
+        buf_a[buf_ib].qs[2 * iqs    ] = uint(data_a_packed16[ib_k].qs[4 * s    ]) | (uint(data_a_packed16[ib_k].qs[4 * s + 1]) << 16);
+        buf_a[buf_ib].qs[2 * iqs + 1] = uint(data_a_packed16[ib_k].qs[4 * s + 2]) | (uint(data_a_packed16[ib_k].qs[4 * s + 3]) << 16);
+
+        if (iqs == 0) {
+            const float d = float(data_a[ib_k].d);
+            buf_a[buf_ib].dsc = FLOAT_TYPEV2(0.5f * d * float(data_a[ib_k].scales[s]),
+                                             0.5f * d * float(data_a[ib_k].scales[s + 1]));
+        }
+    } else {
+        buf_a[buf_ib].qs[2 * iqs    ] = 0;
+        buf_a[buf_ib].qs[2 * iqs + 1] = 0;
+
+        if (iqs == 0) {
+            buf_a[buf_ib].dsc = FLOAT_TYPEV2(0.0f);
+        }
+    }
+}
+
+void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+    cache_a[reg_ib].dsc = buf_a[buf_ib].dsc;
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        cache_a[reg_ib].qs[k] = buf_a[buf_ib].qs[k];
+    }
+}
+
+ACC_TYPE mmq_dot_product(const uint ib_a) {
+    float result = 0.0f;
+    [[unroll]] for (uint h = 0; h < 2; ++h) {
+        int32_t sum = 0;
+        [[unroll]] for (uint l = 0; l < 2; ++l) {
+            const uint u = cache_a[ib_a].qs[2 * h + l];
+            // raw pairwise nibbles: nibble n of word l = elem 8l+n; codes c -> 2c - 15
+            sum += mmq_dot(mmq_a_store(sym_signed(sym_spread4(u & 0xFFFF), 0x0F0F0F0F)), cache_b.qs[4 * h + 2 * l    ]);
+            sum += mmq_dot(mmq_a_store(sym_signed(sym_spread4(u >> 16),    0x0F0F0F0F)), cache_b.qs[4 * h + 2 * l + 1]);
+        }
+        if (MMQ_SUDOT) {
+            sum -= 128 * cache_b_qsum[h];
+        }
+        result += float(cache_a[ib_a].dsc[h]) * float(sum);
+    }
+    return ACC_TYPE(float(cache_b.ds.x) * result);
+}
+#endif
+
 void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
         const uint ib_outer = ib / 4;

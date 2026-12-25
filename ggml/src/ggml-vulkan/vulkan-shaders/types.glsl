@@ -379,6 +379,116 @@ struct block_tq2_0_packed16
 #define DATA_A_QUANT_K
 #endif
 
+// ---------------------------------------------------------------------------
+// Millie-format symmetric K-scale types (ported from the Millie runtime).
+// Byte layouts are normative for files already in circulation; see
+// ggml/src/ggml-common.h. Both blocks are only 2-byte aligned (54 / 74 bytes),
+// so there is no packed32 view; wide loads go through the packed16 view.
+// DATA_A_SYM marks them: dequantize()/dequantize4() return the value without
+// the fp16 super-scale d and get_dm() returns (d, 0).
+// ---------------------------------------------------------------------------
+
+// QT_MS32K4 (Qt_sym_ms_g32_sq4_sg8): ternary (-1/0/+1) mask+sign coding.
+// 256 weights, 8 sub-blocks of 32 with 4-bit unsigned sub-scales (even
+// sub-block in the low nibble); a 256-bit non-zero mask (LSB-first) and 128
+// sign bits (1 = negative), consumed in mask order ACROSS the whole block: the
+// sign of the k-th non-zero (counting from bit 0) is sign bit k. Exactly 128
+// non-zeros. 2+4+32+16 = 54 bytes = 1.6875 bpw.
+#define QUANT_K_QT_MS32K4 256
+#define QUANT_R_QT_MS32K4 1
+
+struct block_qt_ms32k4
+{
+    float16_t d;
+    uint8_t scales[4];
+    uint8_t mask[32];
+    uint8_t signs[16];
+};
+
+struct block_qt_ms32k4_packed16
+{
+    float16_t d;
+    uint16_t scales[2];
+    uint16_t mask[16];
+    uint16_t signs[8];
+};
+
+#if defined(DATA_A_QT_MS32K4)
+#define QUANT_K QUANT_K_QT_MS32K4
+#define QUANT_R QUANT_R_QT_MS32K4
+#define A_TYPE block_qt_ms32k4
+#define A_TYPE_PACKED16 block_qt_ms32k4_packed16
+#define DATA_A_QUANT_K
+#define DATA_A_SYM
+
+// Sign-scatter table: tern_scatter4[(mask_nibble << 4) | sign_nibble] places
+// sign bit k on the k-th set bit of the mask nibble (LSB first). Served from
+// shared memory: an indexed const array lands in slow private storage on some
+// drivers, and this table is hit four times per 16 weights in the hot paths.
+const uint tern_scatter4_const[256] = {
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  1,  0,  1,  0,  1,  0,  1,  0,  1,  0,  1,  0,  1,  0,  1,
+     0,  2,  0,  2,  0,  2,  0,  2,  0,  2,  0,  2,  0,  2,  0,  2,
+     0,  1,  2,  3,  0,  1,  2,  3,  0,  1,  2,  3,  0,  1,  2,  3,
+     0,  4,  0,  4,  0,  4,  0,  4,  0,  4,  0,  4,  0,  4,  0,  4,
+     0,  1,  4,  5,  0,  1,  4,  5,  0,  1,  4,  5,  0,  1,  4,  5,
+     0,  2,  4,  6,  0,  2,  4,  6,  0,  2,  4,  6,  0,  2,  4,  6,
+     0,  1,  2,  3,  4,  5,  6,  7,  0,  1,  2,  3,  4,  5,  6,  7,
+     0,  8,  0,  8,  0,  8,  0,  8,  0,  8,  0,  8,  0,  8,  0,  8,
+     0,  1,  8,  9,  0,  1,  8,  9,  0,  1,  8,  9,  0,  1,  8,  9,
+     0,  2,  8, 10,  0,  2,  8, 10,  0,  2,  8, 10,  0,  2,  8, 10,
+     0,  1,  2,  3,  8,  9, 10, 11,  0,  1,  2,  3,  8,  9, 10, 11,
+     0,  4,  8, 12,  0,  4,  8, 12,  0,  4,  8, 12,  0,  4,  8, 12,
+     0,  1,  4,  5,  8,  9, 12, 13,  0,  1,  4,  5,  8,  9, 12, 13,
+     0,  2,  4,  6,  8, 10, 12, 14,  0,  2,  4,  6,  8, 10, 12, 14,
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15
+};
+shared uint tern_scatter4[256];
+
+#define NEEDS_INIT_IQ_SHMEM
+void init_iq_shmem(uvec3 wgsize)
+{
+    // copy the table into shared memory and sync
+    [[unroll]] for (uint i = 0; i < 256; i += wgsize.x) {
+        uint idx = i + gl_LocalInvocationIndex.x;
+        if (256 % wgsize.x == 0 || idx < 256) {
+            tern_scatter4[idx] = tern_scatter4_const[idx];
+        }
+    }
+    barrier();
+}
+#endif
+
+// Q4_SYM16K (Q4_sym_g16_sq8_sg8): 128 elems, 8 sub-blocks of 16, int8
+// sub-scales, fp16 super-scale. Nibbles are PAIRWISE: byte j of a sub-block
+// holds elems 2j (low nibble) and 2j+1 (high). value = d * scales[s] *
+// (code - 7.5). 74 bytes.
+#define QUANT_K_Q4_SYM16K 128
+#define QUANT_R_Q4_SYM16K 1
+
+struct block_q4_sym16k
+{
+    float16_t d;
+    int8_t scales[8];
+    uint8_t qs[64];
+};
+
+struct block_q4_sym16k_packed16
+{
+    float16_t d;
+    int16_t scales[4];
+    uint16_t qs[32];
+};
+
+#if defined(DATA_A_Q4_SYM16K)
+#define QUANT_K QUANT_K_Q4_SYM16K
+#define QUANT_R QUANT_R_Q4_SYM16K
+#define A_TYPE block_q4_sym16k
+#define A_TYPE_PACKED16 block_q4_sym16k_packed16
+#define DATA_A_QUANT_K
+#define DATA_A_SYM
+#endif
+
 #define QUANT_K_Q3_K 256
 
 struct block_q3_K
