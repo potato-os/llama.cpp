@@ -1840,6 +1840,10 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
         return x;
     }
     ggml_tensor * x = cur;
+    if (!ggml_is_contiguous(x)) {
+        // a view (rows of a merged matmul result) gets its own storage before the sign flip
+        x = ggml_cont(ctx0, x);
+    }
     if (t.perm_rep > 1) {
         // tiled [hd, nk, rep] -> grouped [hd, rep, nk] feature order
         x = ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x);

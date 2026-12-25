@@ -159,6 +159,9 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
+        // 43-54, 56: not assigned here; 55 and 57 follow the Millie-format type ids (no llama-quantize support)
+        LLAMA_FTYPE_MOSTLY_Q4_SYM16K     = 55, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_QT_MS32K4     = 57, // routed experts QT_MS32K4, the rest mostly Q4_SYM16K
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

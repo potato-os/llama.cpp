@@ -2203,6 +2203,13 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         ml.get_key(LLM_KV_PRISM_HADAMARD_SIGN_MODE, sign_mode);
         ml.get_arr(LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES, weight_names);
 
+        // optional: one block size per weight (same order as weight_names), each a multiple of block_size
+        std::vector<int32_t> block_sizes;
+        ml.get_arr(LLM_KV_PRISM_HADAMARD_BLOCK_SIZES, block_sizes, false);
+        if (!block_sizes.empty() && block_sizes.size() != weight_names.size()) {
+            throw std::runtime_error("prism.hadamard.block_sizes must have one entry per weight name");
+        }
+
         if (block_size == 0 || (block_size & (block_size - 1)) != 0) {
             throw std::runtime_error(format("invalid prism.hadamard.block_size: %u", block_size));
         }
@@ -2261,6 +2268,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN35:
             case LLM_ARCH_QWEN35MOE:
             case LLM_ARCH_QWEN3NEXT:
+            case LLM_ARCH_QWEN4EXP:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2278,9 +2286,15 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
                 "ssm_out",
                 "shortconv.in_proj", "shortconv.out_proj",
+                // qwen4exp: hyper-connection mixers, merged GDN projections, PLE projections (all through build_lora_mm)
+                "hc_attn_down_inject", "hc_attn_up", "hc_ffn_down_inject", "hc_ffn_up",
+                "attn_qkv_gate", "ssm_beta_alpha", "ple_key", "ple_value",
             };
             if (name == "output.weight") {
                 return true; // the output head is built through build_lora_mm in every arch
+            }
+            if (name == "output_hc_down.weight" || name == "output_hc_up.weight") {
+                return true; // qwen4exp: the last hyper-connection mixer, build_hc_mix as in the layers
             }
             if (name.compare(0, 4, "blk.") != 0) {
                 return false;
@@ -2302,12 +2316,21 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             return false;
         };
 
-        for (const auto & weight_name : weight_names) {
+        for (size_t i = 0; i < weight_names.size(); ++i) {
+            const std::string & weight_name = weight_names[i];
             if (!is_foldable_weight(weight_name)) {
                 throw std::runtime_error(format(
                     "prism.hadamard: weight '%s' is not on a verified Hadamard-aware matmul path", weight_name.c_str()));
             }
-            if (!hdmd.weight_blocks.emplace(weight_name, block_size).second) {
+            uint32_t weight_block = block_size;
+            if (!block_sizes.empty()) {
+                const int32_t b = block_sizes[i];
+                if (b <= 0 || (b & (b - 1)) != 0 || (uint32_t) b % block_size != 0) {
+                    throw std::runtime_error(format("invalid prism.hadamard block size %d for %s", b, weight_name.c_str()));
+                }
+                weight_block = (uint32_t) b;
+            }
+            if (!hdmd.weight_blocks.emplace(weight_name, weight_block).second) {
                 throw std::runtime_error(format("duplicate prism.hadamard weight: %s", weight_name.c_str()));
             }
         }
